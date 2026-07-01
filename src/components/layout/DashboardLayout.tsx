@@ -16,6 +16,8 @@ import { AIAssistantPanel } from "@/components/dashboard/AIAssistantPanel";
 import { GoalsProgressCard } from "@/components/dashboard/GoalsProgressCard";
 import { ProductivityAnalytics } from "@/components/dashboard/ProductivityAnalytics";
 import { MotivationWidget } from "@/components/dashboard/MotivationWidget";
+import { EnhancedDashboardPanel } from "@/components/dashboard/EnhancedDashboardPanel";
+import { GlobalSearch } from "@/components/layout/GlobalSearch";
 
 export function DashboardLayout() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -50,6 +52,10 @@ export function DashboardLayout() {
                 <MotivationWidget />
               </div>
             </div>
+
+            <div className="mt-4">
+              <EnhancedDashboardPanel />
+            </div>
           </div>
         </main>
       </div>
@@ -57,6 +63,7 @@ export function DashboardLayout() {
       <FloatingVoiceButton />
       <FloatingChatButton />
       <ChatDrawer />
+      <GlobalSearch />
     </div>
   );
 }

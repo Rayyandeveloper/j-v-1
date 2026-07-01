@@ -1,0 +1,23 @@
+
+> jarvis-app@0.1.0 build
+> next build
+
+▲ Next.js 16.2.9 (Turbopack)
+- Environments: .env.local
+
+  Creating an optimized production build ...
+✓ Compiled successfully in 46s
+  Running TypeScript ...
+Failed to type check.
+
+.next/dev/types/routes.d.ts:58:13
+Type error: ';' expected.
+
+  [90m56 |[0m   }
+  [90m57 |[0m }
+[31m[1m>[0m [90m58 |[0m ps<[33mAppRoute[0m [36mextends[0m [33mAppRoutes[0m> {
+  [90m   |[0m             [31m[1m^[0m
+  [90m59 |[0m     params: [33mPromise[0m<[33mParamMap[0m[[33mAppRoute[0m]>
+  [90m60 |[0m     searchParams: [33mPromise[0m<[33mRecord[0m<string, string | string[] | [36mundefined[0m>>
+  [90m61 |[0m   }
+Next.js build worker exited with code: 1 and signal: null

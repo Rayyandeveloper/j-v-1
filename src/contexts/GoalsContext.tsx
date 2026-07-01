@@ -1,10 +1,23 @@
 "use client";
 
-import { createContext, useCallback, useContext, useMemo } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
+import { useAuth } from "@/contexts/AuthContext";
 import { useToast } from "@/contexts/ToastContext";
-import { useLocalStorage } from "@/hooks/useLocalStorage";
-import { generateId } from "@/lib/id";
-import { STORAGE_KEYS } from "@/lib/storage";
+import { createClient } from "@/lib/supabase/client";
+import { getSupabaseErrorMessage, subscribeToTable } from "@/lib/supabase/realtime";
+import {
+  createGoal as createGoalRepo,
+  deleteGoal as deleteGoalRepo,
+  fetchGoals,
+  updateGoal as updateGoalRepo,
+} from "@/repositories/goals.repository";
 import type { CreateGoalInput, Goal, GoalStatus, UpdateGoalInput } from "@/types/goal";
 
 function deriveStatus(progress: number, status?: GoalStatus): GoalStatus {
@@ -24,102 +37,150 @@ type GoalsContextValue = {
   updateGoal: (id: string, input: UpdateGoalInput) => boolean;
   updateProgress: (id: string, progress: number) => void;
   deleteGoal: (id: string) => void;
+  refreshGoals: () => Promise<void>;
 };
 
 const GoalsContext = createContext<GoalsContextValue | null>(null);
 
 export function GoalsProvider({ children }: { children: React.ReactNode }) {
-  const [goals, setGoals, isLoaded] = useLocalStorage<Goal[]>(STORAGE_KEYS.GOALS, []);
-  const { success, error } = useToast();
+  const { user } = useAuth();
+  const supabase = useMemo(() => createClient(), []);
+  const [goals, setGoals] = useState<Goal[]>([]);
+  const [isLoaded, setIsLoaded] = useState(false);
+  const { success, error: toastError } = useToast();
+
+  const refreshGoals = useCallback(async () => {
+    if (!user) {
+      setGoals([]);
+      setIsLoaded(true);
+      return;
+    }
+
+    const { goals: nextGoals, error } = await fetchGoals(supabase, user.id);
+    if (error) {
+      toastError(getSupabaseErrorMessage(error, "Failed to load goals"));
+    } else {
+      setGoals(nextGoals);
+    }
+    setIsLoaded(true);
+  }, [supabase, toastError, user]);
+
+  useEffect(() => {
+    setIsLoaded(false);
+    void refreshGoals();
+  }, [refreshGoals]);
+
+  useEffect(() => {
+    if (!user) return;
+
+    const channel = subscribeToTable(supabase, "goals", user.id, () => {
+      void refreshGoals();
+    });
+
+    return () => {
+      void supabase.removeChannel(channel);
+    };
+  }, [supabase, user, refreshGoals]);
 
   const createGoal = useCallback(
     (input: CreateGoalInput) => {
+      if (!user) {
+        toastError("You must be signed in to create goals");
+        return null;
+      }
+
       if (!input.title.trim()) {
-        error("Goal title is required");
+        toastError("Goal title is required");
         return null;
       }
 
       const progress = Math.min(100, Math.max(0, input.progress ?? 0));
-      const goal: Goal = {
-        id: generateId(),
-        title: input.title.trim(),
-        description: input.description?.trim() ?? "",
-        progress,
-        deadline: input.deadline,
-        status: deriveStatus(progress, input.status),
-        category: input.category,
-        createdAt: new Date().toISOString(),
-      };
 
-      setGoals((prev) => [goal, ...prev]);
-      success("Goal created successfully");
-      return goal;
+      void (async () => {
+        const { error } = await createGoalRepo(supabase, user.id, {
+          ...input,
+          title: input.title.trim(),
+          description: input.description?.trim() ?? "",
+          progress,
+          status: deriveStatus(progress, input.status),
+        });
+
+        if (error) {
+          toastError(getSupabaseErrorMessage(error, "Failed to create goal"));
+          return;
+        }
+
+        success("Goal created successfully");
+        await refreshGoals();
+      })();
+
+      return null;
     },
-    [setGoals, success, error]
+    [refreshGoals, success, supabase, toastError, user]
   );
 
   const updateGoal = useCallback(
     (id: string, input: UpdateGoalInput) => {
-      let updated = false;
+      if (!user) return false;
 
-      setGoals((prev) =>
-        prev.map((goal) => {
-          if (goal.id !== id) return goal;
-          updated = true;
-          const progress =
-            input.progress !== undefined
-              ? Math.min(100, Math.max(0, input.progress))
-              : goal.progress;
-          const status = input.status ?? deriveStatus(progress, goal.status);
+      void (async () => {
+        const progress =
+          input.progress !== undefined
+            ? Math.min(100, Math.max(0, input.progress))
+            : undefined;
 
-          return {
-            ...goal,
-            ...input,
-            title: input.title !== undefined ? input.title.trim() : goal.title,
-            description:
-              input.description !== undefined
-                ? input.description.trim()
-                : goal.description,
-            progress,
-            status,
-          };
-        })
-      );
+        const { error } = await updateGoalRepo(supabase, id, {
+          ...input,
+          title: input.title?.trim(),
+          description: input.description?.trim(),
+          progress,
+          status:
+            progress !== undefined
+              ? deriveStatus(progress, input.status)
+              : input.status,
+        });
 
-      if (updated) success("Goal updated successfully");
-      return updated;
+        if (error) {
+          toastError(getSupabaseErrorMessage(error, "Failed to update goal"));
+          return;
+        }
+
+        success("Goal updated successfully");
+        await refreshGoals();
+      })();
+
+      return true;
     },
-    [setGoals, success]
+    [refreshGoals, success, supabase, toastError, user]
   );
 
   const updateProgress = useCallback(
     (id: string, progress: number) => {
       const clamped = Math.min(100, Math.max(0, progress));
-      setGoals((prev) =>
-        prev.map((goal) => {
-          if (goal.id !== id) return goal;
-          return {
-            ...goal,
-            progress: clamped,
-            status:
-              clamped >= 100
-                ? "completed"
-                : clamped > 0
-                  ? "in-progress"
-                  : "not-started",
-          };
-        })
-      );
+      updateGoal(id, {
+        progress: clamped,
+        status:
+          clamped >= 100 ? "completed" : clamped > 0 ? "in-progress" : "not-started",
+      });
     },
-    [setGoals]
+    [updateGoal]
   );
 
   const deleteGoal = useCallback(
     (id: string) => {
-      setGoals((prev) => prev.filter((g) => g.id !== id));
-      success("Goal deleted");
+      if (!user) return;
+
+      void (async () => {
+        const { error } = await deleteGoalRepo(supabase, id);
+        if (error) {
+          toastError(getSupabaseErrorMessage(error, "Failed to delete goal"));
+          return;
+        }
+        success("Goal deleted");
+        await refreshGoals();
+      })();
     },
-    [setGoals, success]
+    [refreshGoals, success, supabase, toastError, user]
   );
 
   const stats = useMemo(
@@ -157,6 +218,7 @@ export function GoalsProvider({ children }: { children: React.ReactNode }) {
       updateGoal,
       updateProgress,
       deleteGoal,
+      refreshGoals,
     }),
     [
       goals,
@@ -168,6 +230,7 @@ export function GoalsProvider({ children }: { children: React.ReactNode }) {
       updateGoal,
       updateProgress,
       deleteGoal,
+      refreshGoals,
     ]
   );
 

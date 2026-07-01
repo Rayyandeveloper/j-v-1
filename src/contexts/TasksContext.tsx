@@ -1,10 +1,23 @@
 "use client";
 
-import { createContext, useCallback, useContext, useMemo } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
+import { useAuth } from "@/contexts/AuthContext";
 import { useToast } from "@/contexts/ToastContext";
-import { useLocalStorage } from "@/hooks/useLocalStorage";
-import { generateId } from "@/lib/id";
-import { STORAGE_KEYS } from "@/lib/storage";
+import { createClient } from "@/lib/supabase/client";
+import { getSupabaseErrorMessage, subscribeToTable } from "@/lib/supabase/realtime";
+import {
+  createTask as createTaskRepo,
+  deleteTask as deleteTaskRepo,
+  fetchTasks,
+  updateTask as updateTaskRepo,
+} from "@/repositories/tasks.repository";
 import type {
   CreateTaskInput,
   Task,
@@ -82,82 +95,134 @@ type TasksContextValue = {
   updateTask: (id: string, input: UpdateTaskInput) => boolean;
   deleteTask: (id: string) => void;
   toggleComplete: (id: string) => void;
+  refreshTasks: () => Promise<void>;
 };
 
 const TasksContext = createContext<TasksContextValue | null>(null);
 
 export function TasksProvider({ children }: { children: React.ReactNode }) {
-  const [tasks, setTasks, isLoaded] = useLocalStorage<Task[]>(STORAGE_KEYS.TASKS, []);
-  const { success, error } = useToast();
+  const { user } = useAuth();
+  const supabase = useMemo(() => createClient(), []);
+  const [tasks, setTasks] = useState<Task[]>([]);
+  const [isLoaded, setIsLoaded] = useState(false);
+  const { success, error: toastError } = useToast();
+
+  const refreshTasks = useCallback(async () => {
+    if (!user) {
+      setTasks([]);
+      setIsLoaded(true);
+      return;
+    }
+
+    const { tasks: nextTasks, error } = await fetchTasks(supabase, user.id);
+    if (error) {
+      toastError(getSupabaseErrorMessage(error, "Failed to load tasks"));
+    } else {
+      setTasks(nextTasks);
+    }
+    setIsLoaded(true);
+  }, [supabase, toastError, user]);
+
+  useEffect(() => {
+    setIsLoaded(false);
+    void refreshTasks();
+  }, [refreshTasks]);
+
+  useEffect(() => {
+    if (!user) return;
+
+    const channel = subscribeToTable(supabase, "tasks", user.id, () => {
+      void refreshTasks();
+    });
+
+    return () => {
+      void supabase.removeChannel(channel);
+    };
+  }, [supabase, user, refreshTasks]);
 
   const createTask = useCallback(
     (input: CreateTaskInput) => {
-      if (!input.title.trim()) {
-        error("Task title is required");
+      if (!user) {
+        toastError("You must be signed in to create tasks");
         return null;
       }
 
-      const task: Task = {
-        id: generateId(),
-        title: input.title.trim(),
-        description: input.description?.trim() ?? "",
-        priority: input.priority,
-        dueDate: input.dueDate,
-        completed: false,
-        createdAt: new Date().toISOString(),
-      };
+      if (!input.title.trim()) {
+        toastError("Task title is required");
+        return null;
+      }
 
-      setTasks((prev) => [task, ...prev]);
-      success("Task created successfully");
-      return task;
+      void (async () => {
+        const { task, error } = await createTaskRepo(supabase, user.id, {
+          ...input,
+          title: input.title.trim(),
+          description: input.description?.trim() ?? "",
+        });
+
+        if (error || !task) {
+          toastError(getSupabaseErrorMessage(error, "Failed to create task"));
+          return;
+        }
+
+        success("Task created successfully");
+        await refreshTasks();
+      })();
+
+      return null;
     },
-    [setTasks, success, error]
+    [refreshTasks, success, supabase, toastError, user]
   );
 
   const updateTask = useCallback(
     (id: string, input: UpdateTaskInput) => {
-      let updated = false;
+      if (!user) return false;
 
-      setTasks((prev) =>
-        prev.map((task) => {
-          if (task.id !== id) return task;
-          updated = true;
-          return {
-            ...task,
-            ...input,
-            title: input.title !== undefined ? input.title.trim() : task.title,
-            description:
-              input.description !== undefined
-                ? input.description.trim()
-                : task.description,
-          };
-        })
-      );
+      void (async () => {
+        const { error } = await updateTaskRepo(supabase, id, {
+          ...input,
+          title: input.title?.trim(),
+          description: input.description?.trim(),
+        });
 
-      if (updated) success("Task updated successfully");
-      return updated;
+        if (error) {
+          toastError(getSupabaseErrorMessage(error, "Failed to update task"));
+          return;
+        }
+
+        success("Task updated successfully");
+        await refreshTasks();
+      })();
+
+      return true;
     },
-    [setTasks, success]
+    [refreshTasks, success, supabase, toastError, user]
   );
 
   const deleteTask = useCallback(
     (id: string) => {
-      setTasks((prev) => prev.filter((t) => t.id !== id));
-      success("Task deleted");
+      if (!user) return;
+
+      void (async () => {
+        const { error } = await deleteTaskRepo(supabase, id);
+        if (error) {
+          toastError(getSupabaseErrorMessage(error, "Failed to delete task"));
+          return;
+        }
+        success("Task deleted");
+        await refreshTasks();
+      })();
     },
-    [setTasks, success]
+    [refreshTasks, success, supabase, toastError, user]
   );
 
   const toggleComplete = useCallback(
     (id: string) => {
-      setTasks((prev) =>
-        prev.map((task) =>
-          task.id === id ? { ...task, completed: !task.completed } : task
-        )
-      );
+      const task = tasks.find((t) => t.id === id);
+      if (!task) return;
+      updateTask(id, { completed: !task.completed });
       success("Task status updated");
     },
-    [setTasks, success]
+    [tasks, updateTask, success]
   );
 
   const stats = useMemo(
@@ -184,6 +249,7 @@ export function TasksProvider({ children }: { children: React.ReactNode }) {
       updateTask,
       deleteTask,
       toggleComplete,
+      refreshTasks,
     }),
     [
       tasks,
@@ -194,6 +260,7 @@ export function TasksProvider({ children }: { children: React.ReactNode }) {
       updateTask,
       deleteTask,
       toggleComplete,
+      refreshTasks,
     ]
   );
 

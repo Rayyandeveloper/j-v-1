@@ -4,19 +4,30 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
+import { useAuth } from "@/contexts/AuthContext";
 import { useToast } from "@/contexts/ToastContext";
-import { useLocalStorage } from "@/hooks/useLocalStorage";
 import { generatePlan, streamChatMessage } from "@/lib/ai/client";
-import { generateId } from "@/lib/id";
-import { STORAGE_KEYS } from "@/lib/storage";
-import type { ChatHistoryState, ChatMessage, PlannerRequest, PlannerResponse } from "@/types/ai";
+import { createClient } from "@/lib/supabase/client";
+import { getSupabaseErrorMessage, subscribeToTable } from "@/lib/supabase/realtime";
+import {
+  deleteChatHistory,
+  fetchChatMessages,
+  insertChatMessage,
+  updateChatMessage,
+} from "@/repositories/chat.repository";
+import { createRoadmap, deleteRoadmap, fetchRoadmaps } from "@/repositories/roadmaps.repository";
+import type { ChatMessage, PlannerRequest, PlannerResponse } from "@/types/ai";
 
-const EMPTY_HISTORY: ChatHistoryState = {
-  messages: [],
-  updatedAt: new Date().toISOString(),
+const PLANNER_TITLES: Record<PlannerRequest["type"], string> = {
+  "learning-roadmap": "Learning Roadmap",
+  "project-plan": "Project Plan",
+  "goal-breakdown": "Goal Breakdown",
+  "weekly-action-plan": "Weekly Action Plan",
 };
 
 type GeminiContextValue = {
@@ -39,64 +50,128 @@ type GeminiContextValue = {
 const GeminiContext = createContext<GeminiContextValue | null>(null);
 
 export function GeminiProvider({ children }: { children: React.ReactNode }) {
-  const [history, setHistory, isLoaded] = useLocalStorage<ChatHistoryState>(
-    STORAGE_KEYS.CHAT_HISTORY,
-    EMPTY_HISTORY
-  );
-  const [plannerHistory, setPlannerHistory, plannerLoaded] = useLocalStorage<PlannerResponse[]>(
-    STORAGE_KEYS.PLANNER_HISTORY,
-    []
-  );
-
+  const { user } = useAuth();
+  const supabase = useMemo(() => createClient(), []);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [plannerHistory, setPlannerHistory] = useState<PlannerResponse[]>([]);
+  const [isLoaded, setIsLoaded] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [isStreaming, setIsStreaming] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [chatOpen, setChatOpen] = useState(false);
   const { error: toastError, success } = useToast();
 
-  const messages = history.messages;
+  const refreshChat = useCallback(async () => {
+    if (!user) {
+      setMessages([]);
+      setIsLoaded(true);
+      return;
+    }
 
-  const persistMessages = useCallback(
-    (nextMessages: ChatMessage[]) => {
-      setHistory({
-        messages: nextMessages,
-        updatedAt: new Date().toISOString(),
-      });
-    },
-    [setHistory]
-  );
+    const { messages: nextMessages, error: fetchError } = await fetchChatMessages(
+      supabase,
+      user.id
+    );
+
+    if (fetchError) {
+      toastError(getSupabaseErrorMessage(fetchError, "Failed to load chat history"));
+    } else {
+      setMessages(nextMessages);
+    }
+    setIsLoaded(true);
+  }, [supabase, toastError, user]);
+
+  const refreshPlannerHistory = useCallback(async () => {
+    if (!user) {
+      setPlannerHistory([]);
+      return;
+    }
+
+    const { roadmaps, error: fetchError } = await fetchRoadmaps(supabase, user.id);
+    if (fetchError) {
+      toastError(getSupabaseErrorMessage(fetchError, "Failed to load planner history"));
+      return;
+    }
+
+    setPlannerHistory(
+      roadmaps.slice(0, 20).map((roadmap) => ({
+        type: "learning-roadmap" as const,
+        content: roadmap.content,
+        provider: "gemini" as const,
+        generatedAt: roadmap.createdAt,
+      }))
+    );
+  }, [supabase, toastError, user]);
+
+  useEffect(() => {
+    setIsLoaded(false);
+    void refreshChat();
+    void refreshPlannerHistory();
+  }, [refreshChat, refreshPlannerHistory]);
+
+  const isStreamingRef = useRef(isStreaming);
+
+  useEffect(() => {
+    isStreamingRef.current = isStreaming;
+  }, [isStreaming]);
+
+  useEffect(() => {
+    if (!user) return;
+
+    const chatChannel = subscribeToTable(supabase, "chat_history", user.id, () => {
+      if (!isStreamingRef.current) void refreshChat();
+    });
+
+    const roadmapChannel = subscribeToTable(supabase, "roadmaps", user.id, () => {
+      void refreshPlannerHistory();
+    });
+
+    return () => {
+      void supabase.removeChannel(chatChannel);
+      void supabase.removeChannel(roadmapChannel);
+    };
+  }, [refreshChat, refreshPlannerHistory, supabase, user]);
 
   const sendMessage = useCallback(
     async (content: string) => {
       const trimmed = content.trim();
-      if (!trimmed || isLoading || isStreaming) return;
+      if (!trimmed || isLoading || isStreaming || !user) return;
 
       setError(null);
       setIsLoading(true);
       setIsStreaming(true);
 
-      const userMessage: ChatMessage = {
-        id: generateId(),
-        role: "user",
-        content: trimmed,
-        createdAt: new Date().toISOString(),
-      };
+      const priorMessages = messages;
 
-      const assistantId = generateId();
-      const assistantMessage: ChatMessage = {
-        id: assistantId,
-        role: "assistant",
-        content: "",
-        createdAt: new Date().toISOString(),
-      };
+      const { message: userMessage, error: userError } = await insertChatMessage(
+        supabase,
+        user.id,
+        { role: "user", content: trimmed }
+      );
 
-      const nextMessages = [...messages, userMessage, assistantMessage];
-      persistMessages(nextMessages);
+      if (userError || !userMessage) {
+        toastError(getSupabaseErrorMessage(userError, "Failed to save message"));
+        setIsLoading(false);
+        setIsStreaming(false);
+        return;
+      }
+
+      const { message: assistantMessage, error: assistantInsertError } =
+        await insertChatMessage(supabase, user.id, { role: "assistant", content: "" });
+
+      if (assistantInsertError || !assistantMessage) {
+        toastError(getSupabaseErrorMessage(assistantInsertError, "Failed to start response"));
+        setIsLoading(false);
+        setIsStreaming(false);
+        return;
+      }
+
+      setMessages((prev) => [...prev, userMessage, assistantMessage]);
 
       try {
-        await streamChatMessage(
+        const fullResponse = await streamChatMessage(
           {
-            messages: [...messages, userMessage].map(({ role, content: text }) => ({
+            messages: [...priorMessages, userMessage].map(({ role, content: text }) => ({
               role,
               content: text,
             })),
@@ -104,31 +179,41 @@ export function GeminiProvider({ children }: { children: React.ReactNode }) {
             provider: "gemini",
           },
           (streamedText) => {
-            persistMessages(
-              nextMessages.map((msg) =>
-                msg.id === assistantId ? { ...msg, content: streamedText } : msg
+            setMessages((prev) =>
+              prev.map((msg) =>
+                msg.id === assistantMessage.id ? { ...msg, content: streamedText } : msg
               )
             );
           }
         );
+
+        await updateChatMessage(supabase, assistantMessage.id, fullResponse);
+        await refreshChat();
       } catch (err) {
         const message = err instanceof Error ? err.message : "Failed to send message";
         setError(message);
         toastError(message);
-        persistMessages(messages.filter((m) => m.id !== assistantId));
       } finally {
         setIsLoading(false);
         setIsStreaming(false);
       }
     },
-    [isLoading, isStreaming, messages, persistMessages, toastError]
+    [isLoading, isStreaming, messages, refreshChat, supabase, toastError, user]
   );
 
-  const clearHistory = useCallback(() => {
-    persistMessages([]);
+  const clearHistory = useCallback(async () => {
+    if (!user) return;
+
+    const { error: clearError } = await deleteChatHistory(supabase, user.id);
+    if (clearError) {
+      toastError(getSupabaseErrorMessage(clearError, "Failed to clear chat"));
+      return;
+    }
+
+    setMessages([]);
     setError(null);
     success("Chat history cleared");
-  }, [persistMessages, success]);
+  }, [success, supabase, toastError, user]);
 
   const openChat = useCallback(() => setChatOpen(true), []);
   const closeChat = useCallback(() => setChatOpen(false), []);
@@ -136,12 +221,23 @@ export function GeminiProvider({ children }: { children: React.ReactNode }) {
 
   const generatePlanner = useCallback(
     async (request: PlannerRequest): Promise<PlannerResponse | null> => {
+      if (!user) {
+        toastError("You must be signed in to generate plans");
+        return null;
+      }
+
       setError(null);
       setIsLoading(true);
 
       try {
         const result = await generatePlan({ ...request, provider: "gemini" });
-        setPlannerHistory((prev) => [result, ...prev].slice(0, 20));
+
+        await createRoadmap(supabase, user.id, {
+          title: PLANNER_TITLES[request.type],
+          content: result.content,
+        });
+
+        await refreshPlannerHistory();
         success("Plan generated successfully");
         return result;
       } catch (err) {
@@ -153,18 +249,22 @@ export function GeminiProvider({ children }: { children: React.ReactNode }) {
         setIsLoading(false);
       }
     },
-    [setPlannerHistory, success, toastError]
+    [refreshPlannerHistory, success, supabase, toastError, user]
   );
 
-  const clearPlannerHistory = useCallback(() => {
+  const clearPlannerHistory = useCallback(async () => {
+    if (!user) return;
+
+    const { roadmaps } = await fetchRoadmaps(supabase, user.id);
+    await Promise.all(roadmaps.map((roadmap) => deleteRoadmap(supabase, roadmap.id)));
     setPlannerHistory([]);
     success("Planner history cleared");
-  }, [setPlannerHistory, success]);
+  }, [success, supabase, user]);
 
   const value = useMemo(
     () => ({
       messages,
-      isLoaded: isLoaded && plannerLoaded,
+      isLoaded,
       isLoading,
       isStreaming,
       error,
@@ -181,7 +281,6 @@ export function GeminiProvider({ children }: { children: React.ReactNode }) {
     [
       messages,
       isLoaded,
-      plannerLoaded,
       isLoading,
       isStreaming,
       error,

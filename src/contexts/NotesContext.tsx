@@ -1,10 +1,23 @@
 "use client";
 
-import { createContext, useCallback, useContext, useMemo } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
+import { useAuth } from "@/contexts/AuthContext";
 import { useToast } from "@/contexts/ToastContext";
-import { useLocalStorage } from "@/hooks/useLocalStorage";
-import { generateId } from "@/lib/id";
-import { STORAGE_KEYS } from "@/lib/storage";
+import { createClient } from "@/lib/supabase/client";
+import { getSupabaseErrorMessage, subscribeToTable } from "@/lib/supabase/realtime";
+import {
+  createNote as createNoteRepo,
+  deleteNote as deleteNoteRepo,
+  fetchNotes,
+  updateNote as updateNoteRepo,
+} from "@/repositories/notes.repository";
 import type { CreateNoteInput, Note, UpdateNoteInput } from "@/types/note";
 
 export function searchNotes(notes: Note[], query: string): Note[] {
@@ -23,65 +36,122 @@ type NotesContextValue = {
   createNote: (input: CreateNoteInput) => Note | null;
   updateNote: (id: string, input: UpdateNoteInput, silent?: boolean) => boolean;
   deleteNote: (id: string) => void;
+  refreshNotes: () => Promise<void>;
 };
 
 const NotesContext = createContext<NotesContextValue | null>(null);
 
 export function NotesProvider({ children }: { children: React.ReactNode }) {
-  const [notes, setNotes, isLoaded] = useLocalStorage<Note[]>(STORAGE_KEYS.NOTES, []);
-  const { success, error } = useToast();
+  const { user } = useAuth();
+  const supabase = useMemo(() => createClient(), []);
+  const [notes, setNotes] = useState<Note[]>([]);
+  const [isLoaded, setIsLoaded] = useState(false);
+  const { success, error: toastError } = useToast();
+
+  const refreshNotes = useCallback(async () => {
+    if (!user) {
+      setNotes([]);
+      setIsLoaded(true);
+      return;
+    }
+
+    const { notes: nextNotes, error } = await fetchNotes(supabase, user.id);
+    if (error) {
+      toastError(getSupabaseErrorMessage(error, "Failed to load notes"));
+    } else {
+      setNotes(nextNotes);
+    }
+    setIsLoaded(true);
+  }, [supabase, toastError, user]);
+
+  useEffect(() => {
+    setIsLoaded(false);
+    void refreshNotes();
+  }, [refreshNotes]);
+
+  useEffect(() => {
+    if (!user) return;
+
+    const channel = subscribeToTable(supabase, "notes", user.id, () => {
+      void refreshNotes();
+    });
+
+    return () => {
+      void supabase.removeChannel(channel);
+    };
+  }, [supabase, user, refreshNotes]);
 
   const createNote = useCallback(
     (input: CreateNoteInput) => {
-      if (!input.title.trim()) {
-        error("Note title is required");
+      if (!user) {
+        toastError("You must be signed in to create notes");
         return null;
       }
 
-      const note: Note = {
-        id: generateId(),
-        title: input.title.trim(),
-        content: input.content?.trim() ?? "",
-        updatedAt: new Date().toISOString(),
-      };
+      if (!input.title.trim()) {
+        toastError("Note title is required");
+        return null;
+      }
 
-      setNotes((prev) => [note, ...prev]);
-      success("Note created successfully");
-      return note;
+      void (async () => {
+        const { error } = await createNoteRepo(supabase, user.id, {
+          title: input.title.trim(),
+          content: input.content?.trim() ?? "",
+        });
+
+        if (error) {
+          toastError(getSupabaseErrorMessage(error, "Failed to create note"));
+          return;
+        }
+
+        success("Note created successfully");
+        await refreshNotes();
+      })();
+
+      return null;
     },
-    [setNotes, success, error]
+    [refreshNotes, success, supabase, toastError, user]
   );
 
   const updateNote = useCallback(
     (id: string, input: UpdateNoteInput, silent = false) => {
-      let updated = false;
+      if (!user) return false;
 
-      setNotes((prev) =>
-        prev.map((note) => {
-          if (note.id !== id) return note;
-          updated = true;
-          return {
-            ...note,
-            ...input,
-            title: input.title !== undefined ? input.title.trim() : note.title,
-            content: input.content !== undefined ? input.content : note.content,
-            updatedAt: new Date().toISOString(),
-          };
-        })
-      );
+      void (async () => {
+        const { error } = await updateNoteRepo(supabase, id, {
+          title: input.title?.trim(),
+          content: input.content,
+        });
 
-      if (updated && !silent) success("Note saved");
-      return updated;
+        if (error) {
+          toastError(getSupabaseErrorMessage(error, "Failed to save note"));
+          return;
+        }
+
+        if (!silent) success("Note saved");
+        await refreshNotes();
+      })();
+
+      return true;
     },
-    [setNotes, success]
+    [refreshNotes, success, supabase, toastError, user]
   );
 
   const deleteNote = useCallback(
     (id: string) => {
-      setNotes((prev) => prev.filter((n) => n.id !== id));
-      success("Note deleted");
+      if (!user) return;
+
+      void (async () => {
+        const { error } = await deleteNoteRepo(supabase, id);
+        if (error) {
+          toastError(getSupabaseErrorMessage(error, "Failed to delete note"));
+          return;
+        }
+        success("Note deleted");
+        await refreshNotes();
+      })();
     },
-    [setNotes, success]
+    [refreshNotes, success, supabase, toastError, user]
   );
 
   const stats = useMemo(() => ({ total: notes.length }), [notes]);
@@ -94,8 +164,9 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       createNote,
       updateNote,
       deleteNote,
+      refreshNotes,
     }),
-    [notes, isLoaded, stats, createNote, updateNote, deleteNote]
+    [notes, isLoaded, stats, createNote, updateNote, deleteNote, refreshNotes]
   );
 
   return <NotesContext.Provider value={value}>{children}</NotesContext.Provider>;

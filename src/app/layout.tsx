@@ -16,6 +16,7 @@ const geistMono = Geist_Mono({
 export const metadata: Metadata = {
   title: "JARVIS OS — AI Assistant Dashboard",
   description: "A futuristic AI operating system dashboard powered by JARVIS",
+  manifest: "/manifest.json",
 };
 
 export default function RootLayout({
@@ -30,6 +31,17 @@ export default function RootLayout({
     >
       <body className="min-h-full bg-[#030712] text-slate-100">
         <Providers>{children}</Providers>
+        <script
+          dangerouslySetInnerHTML={{
+            __html: `
+              if ('serviceWorker' in navigator) {
+                window.addEventListener('load', () => {
+                  navigator.serviceWorker.register('/sw.js').catch(() => {});
+                });
+              }
+            `,
+          }}
+        />
       </body>
     </html>
   );

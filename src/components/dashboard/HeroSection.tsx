@@ -3,9 +3,12 @@
 import { motion } from "framer-motion";
 import { AICore } from "@/components/dashboard/AICore";
 import { ListeningBar } from "@/components/dashboard/ListeningBar";
-import { userProfile } from "@/data/dashboard";
+import { useAuth } from "@/hooks/useAuth";
 
 export function HeroSection() {
+  const { profile, isLoading } = useAuth();
+  const name = profile?.fullName || "there";
+
   return (
     <section className="flex flex-col items-center py-6 sm:py-8">
       <motion.div
@@ -15,7 +18,7 @@ export function HeroSection() {
         className="mb-6 text-center"
       >
         <h2 className="text-2xl font-bold text-white sm:text-3xl lg:text-4xl">
-          Hello, {userProfile.name}{" "}
+          Hello, {isLoading ? "..." : name.split(" ")[0]}{" "}
           <motion.span
             animate={{ rotate: [0, 14, -8, 14, 0] }}
             transition={{ duration: 1.5, repeat: Infinity, repeatDelay: 3 }}
