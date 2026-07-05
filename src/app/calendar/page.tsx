@@ -48,50 +48,52 @@ export default function CalendarPage() {
 
   const [customEvents, setCustomEvents] = useLocalStorage<CalendarEvent[]>("jarvis-calendar-events", []);
 
-  const linkedEvents = useMemo<CalendarEvent[]>(
-    () => [
-      ...tasks
-        .filter((task) => !task.completed)
-        .slice(0, 3)
-        .map((task) => ({
-          id: task.id,
-          title: task.title,
-          description: task.description,
-          category: "Task",
-          date: task.dueDate,
-          startTime: "09:00",
-          endTime: "10:00",
-        })),
-      ...goals.slice(0, 2).map((goal) => ({
-        id: goal.id,
-        title: goal.title,
-        description: goal.description,
-        category: "Goal",
-        date: goal.deadline,
-        startTime: "11:00",
-        endTime: "12:00",
-      })),
-      ...roadmaps.slice(0, 2).map((roadmap) => ({
-        id: roadmap.id,
-        title: roadmap.title,
-        description: roadmap.content,
-        category: "Roadmap",
-        date: roadmap.createdAt,
-        startTime: "14:00",
-        endTime: "15:00",
-      })),
-      ...projects.slice(0, 2).map((project) => ({
-        id: project.id,
-        title: project.title,
-        description: project.description,
-        category: "Project",
-        date: project.createdAt,
-        startTime: "16:00",
-        endTime: "17:00",
-      })),
-    ],
-    [tasks, goals, roadmaps, projects]
-  );
+  const linkedEvents = useMemo<CalendarEvent[]>(() => {
+    const taskEvents: CalendarEvent[] = tasks
+      .filter((task) => !task.completed)
+      .slice(0, 3)
+      .map((task): CalendarEvent => ({
+        id: task.id,
+        title: task.title,
+        description: task.description ?? "",
+        category: "Task",
+        date: task.dueDate,
+        startTime: "09:00",
+        endTime: "10:00",
+      }));
+
+    const goalEvents: CalendarEvent[] = goals.slice(0, 2).map((goal): CalendarEvent => ({
+      id: goal.id,
+      title: goal.title,
+      description: goal.description ?? "",
+      category: "Goal",
+      date: goal.deadline,
+      startTime: "11:00",
+      endTime: "12:00",
+    }));
+
+    const roadmapEvents: CalendarEvent[] = roadmaps.slice(0, 2).map((roadmap): CalendarEvent => ({
+      id: roadmap.id,
+      title: roadmap.title,
+      description: roadmap.content ?? "",
+      category: "Roadmap",
+      date: roadmap.createdAt,
+      startTime: "14:00",
+      endTime: "15:00",
+    }));
+
+    const projectEvents: CalendarEvent[] = projects.slice(0, 2).map((project): CalendarEvent => ({
+      id: project.id,
+      title: project.title,
+      description: project.description ?? "",
+      category: "Project",
+      date: project.createdAt,
+      startTime: "16:00",
+      endTime: "17:00",
+    }));
+
+    return [...taskEvents, ...goalEvents, ...roadmapEvents, ...projectEvents];
+  }, [tasks, goals, roadmaps, projects]);
 
   const events = useMemo(() => [...linkedEvents, ...customEvents], [linkedEvents, customEvents]);
 
